@@ -13,8 +13,11 @@ public enum RDFCanonize {}
 
 extension RDFCanonize {
     /// Canonicalize an N-Quads document. Returns canonical N-Quads
-    /// with `_:c14n0`, `_:c14n1`, … blank-node labels in lexicographic
-    /// order.
+    /// with `_:c14n0`, `_:c14n1`, … blank-node labels in Unicode code
+    /// point order.
+    ///
+    /// The input must be well-formed N-Quads with absolute IRIs;
+    /// anything else throws.
     public static func canonicalize(
         nquads: String,
         hashAlgorithm: HashAlgorithm = .sha256,
@@ -29,6 +32,8 @@ extension RDFCanonize {
     }
 
     /// Canonicalize an already-parsed list of quads.
+    ///
+    /// Throws `InvalidQuadError` for a quad that N-Quads cannot express.
     public static func canonicalize(
         quads: [Quad],
         hashAlgorithm: HashAlgorithm = .sha256,
@@ -36,14 +41,34 @@ extension RDFCanonize {
     ) throws -> String {
         // An RDF dataset is a set — duplicate quads collapse to one.
         // RDFC-1.0 operates on the deduplicated dataset.
-        let dataset = deduplicate(quads)
+        let dataset = try deduplicate(quads.map(validated))
         let labels = try Canonicalizer.canonicalLabels(
             for: dataset,
             hashAlgorithm: hashAlgorithm,
             workFactor: workFactor
         )
-        let relabeled = dataset.map { relabel($0, with: labels) }
-        return NQuadsWriter.serialize(quads: relabeled.sorted { $0.canonicalKey < $1.canonicalKey })
+        let lines = dataset.map { ScalarString(NQuadsWriter.serialize(quad: relabel($0, with: labels))) }
+        return NQuadsWriter.serialize(lines: lines.sorted().map(\.value))
+    }
+
+    /// Reject what N-Quads cannot express, and reduce literals to what it
+    /// does express so that quads written identically compare equal.
+    private static func validated(_ quad: Quad) throws -> Quad {
+        if case .literal = quad.subject { throw InvalidQuadError.misplacedTerm(quad.subject) }
+        guard case .iri = quad.predicate else { throw InvalidQuadError.misplacedTerm(quad.predicate) }
+        if let graph = quad.graph, case .literal = graph { throw InvalidQuadError.misplacedTerm(graph) }
+
+        guard case .literal(let literal) = quad.object else { return quad }
+        if let tag = literal.language, !NQuadsParser.isLanguageTag(tag) {
+            throw InvalidQuadError.malformedLanguageTag(tag)
+        }
+        var quad = quad
+        quad.object = .literal(Literal(
+            value: literal.value,
+            datatype: literal.language == nil ? literal.datatype : Literal.rdfLangString,
+            language: literal.language
+        ))
+        return quad
     }
 
     /// Stable dedup: keep first occurrence, preserve original order.
@@ -57,7 +82,7 @@ extension RDFCanonize {
         return out
     }
 
-    private static func relabel(_ quad: Quad, with labels: [String: String]) -> Quad {
+    private static func relabel(_ quad: Quad, with labels: [ScalarString: String]) -> Quad {
         Quad(
             subject: relabel(quad.subject, with: labels),
             predicate: quad.predicate,
@@ -66,21 +91,10 @@ extension RDFCanonize {
         )
     }
 
-    private static func relabel(_ term: Term, with labels: [String: String]) -> Term {
-        if case .blankNode(let id) = term, let canonical = labels[id] {
+    private static func relabel(_ term: Term, with labels: [ScalarString: String]) -> Term {
+        if case .blankNode(let id) = term, let canonical = labels[ScalarString(id)] {
             return .blankNode(canonical)
         }
         return term
-    }
-}
-
-extension RDFCanonize.Quad {
-    /// Stable sort key for canonical N-Quads output (the canonical
-    /// blank-node labels have already been applied).
-    var canonicalKey: String {
-        let w = RDFCanonize.NQuadsWriter.self
-        var s = "\(w.serialize(term: subject)) \(w.serialize(term: predicate)) \(w.serialize(term: object))"
-        if let g = graph { s += " \(w.serialize(term: g))" }
-        return s
     }
 }

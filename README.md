@@ -38,7 +38,11 @@ _:b2 <http://example.org/q> "leaf" .
 ```
 
 Blank-node labels are reassigned to `_:c14n0`, `_:c14n1`, …; quads are
-emitted in lexicographic order; duplicate quads collapse.
+emitted in Unicode code point order; duplicate quads collapse. Text is
+never normalized: `é` and `e` + U+0301 are different values.
+
+Input must be well-formed N-Quads with absolute IRIs. Bad escapes, a
+missing final dot or a term in the wrong position throw.
 
 If you already have parsed quads — for example from a JSON-LD `toRdf`
 pass — skip the parser:
@@ -46,6 +50,10 @@ pass — skip the parser:
 ```swift
 let canonical = try RDFCanonize.canonicalize(quads: quads)
 ```
+
+Quads that N-Quads cannot express, such as a malformed language tag or a
+literal subject, throw `RDFCanonize.InvalidQuadError`. A literal's
+`direction` has no RDF 1.1 N-Quads form and is not part of the output.
 
 ## Installation
 
@@ -88,6 +96,12 @@ Trusted inputs canonicalize without a bound — that's the default
 symmetric topology would explode the N-Degree Hash recursion. The
 deep-iteration budget is `nonUniqueBlankNodeCount ^ workFactor`;
 exceeding it throws `RDFCanonize.CanonicalizeError.iterationLimitExceeded`.
+
+A finite `workFactor` also sets a fixed ceiling on total n-degree work,
+whatever the size of the input, so rejection takes about a second at most
+in a release build for small inputs. A few hundred mutually
+indistinguishable blank nodes on one path can reach it; use `.max` for
+trusted data of that shape.
 
 ```swift
 do {

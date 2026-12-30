@@ -15,10 +15,20 @@ extension RDFCanonize {
             let data = Data(s.utf8)
             switch self {
             case .sha256:
-                return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                return Self.hex(SHA256.hash(data: data))
             case .sha384:
-                return SHA384.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                return Self.hex(SHA384.hash(data: data))
             }
+        }
+
+        private static func hex(_ digest: some Sequence<UInt8>) -> String {
+            let digits = Array("0123456789abcdef".utf8)
+            var out: [UInt8] = []
+            for byte in digest {
+                out.append(digits[Int(byte >> 4)])
+                out.append(digits[Int(byte & 0x0F)])
+            }
+            return String(decoding: out, as: UTF8.self)
         }
     }
 }

@@ -13,8 +13,8 @@ extension RDFCanonize {
     /// when exploring permutations.
     struct IdentifierIssuer: Sendable, Hashable {
         let prefix: String
-        private(set) var existing: [String: String] = [:]
-        private(set) var order: [String] = []
+        private(set) var existing: [ScalarString: String] = [:]
+        private(set) var order: [ScalarString] = []
         private var counter: Int = 0
 
         init(prefix: String) {
@@ -24,7 +24,7 @@ extension RDFCanonize {
         /// Return the issued id for `old`, creating one if needed.
         /// The returned identifier carries the `_:` N-Quads prefix.
         @discardableResult
-        mutating func getId(_ old: String) -> String {
+        mutating func getId(_ old: ScalarString) -> String {
             if let existingID = existing[old] { return existingID }
             let issued = "_:\(prefix)\(counter)"
             counter += 1
@@ -34,11 +34,11 @@ extension RDFCanonize {
         }
 
         /// Whether `old` has already been issued an identifier.
-        func hasId(_ old: String) -> Bool { existing[old] != nil }
+        func hasId(_ old: ScalarString) -> Bool { existing[old] != nil }
 
         /// Original ids in the order they were issued — used by the
         /// canonical issuer when transferring labels from a chosen
         /// temporary issuer.
-        var issuedOrder: [String] { order }
+        var issuedOrder: [ScalarString] { order }
     }
 }

@@ -179,11 +179,11 @@ struct ConformanceTests {
     /// The suite's expected map JSON uses bare labels (`"e0"`, `"c14n0"`)
     /// while our internal map carries `_:` prefixes. Normalize both
     /// sides by stripping the prefix.
-    private static func stripBlankNodePrefixes(_ raw: [String: String]) -> [String: String] {
+    private static func stripBlankNodePrefixes(_ raw: [RDFCanonize.ScalarString: String]) -> [String: String] {
         var out: [String: String] = [:]
         out.reserveCapacity(raw.count)
         for (k, v) in raw {
-            out[strip(k)] = strip(v)
+            out[strip(k.value)] = strip(v)
         }
         return out
     }

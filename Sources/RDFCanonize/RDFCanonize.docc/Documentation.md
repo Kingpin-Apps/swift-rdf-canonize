@@ -58,7 +58,11 @@ let canonical = try RDFCanonize.canonicalize(nquads: input)
 ```
 
 Blank-node labels are reassigned to `_:c14n0`, `_:c14n1`, …; quads are
-emitted in lexicographic order; duplicate quads collapse.
+emitted in Unicode code point order; duplicate quads collapse. Text is
+never normalized: `é` and `e` + U+0301 are different values.
+
+Input must be well-formed N-Quads with absolute IRIs; anything else
+throws.
 
 ## Working from parsed quads
 
@@ -73,7 +77,10 @@ let canonical = try RDFCanonize.canonicalize(quads: quads)
 
 This is the path JSON-LD callers should take after their `toRdf` pass
 materializes the document — it avoids an unnecessary N-Quads
-round-trip.
+round-trip. Quads that N-Quads cannot express, such as a malformed
+language tag or a literal subject, throw ``RDFCanonize/InvalidQuadError``.
+A literal's ``RDFCanonize/Literal/direction`` has no RDF 1.1 N-Quads form
+and is not part of the output.
 
 ## Hash algorithm
 
@@ -96,6 +103,12 @@ N-Degree Hash recursion, pass a finite `workFactor`. The deep-iteration
 budget is then `nonUniqueBlankNodeCount ^ workFactor`; exceeding it
 raises ``RDFCanonize/CanonicalizeError/iterationLimitExceeded(limit:)``.
 
+A finite `workFactor` also sets a fixed ceiling on total n-degree work,
+whatever the size of the input, so rejection takes about a second at most
+in a release build for small inputs. A few hundred mutually
+indistinguishable blank nodes on one path can reach it; use `.max` for
+trusted data of that shape.
+
 ```swift
 do {
     let canonical = try RDFCanonize.canonicalize(
@@ -103,7 +116,7 @@ do {
         workFactor: 1
     )
 } catch RDFCanonize.CanonicalizeError.iterationLimitExceeded(let limit) {
-    // Input would have required more than `limit` N-Degree iterations.
+    // Input would have required more than `limit` units of n-degree work.
 }
 ```
 
@@ -145,6 +158,7 @@ reproduce it here, refer to the source:
 
 - ``RDFCanonize/HashAlgorithm``
 - ``RDFCanonize/CanonicalizeError``
+- ``RDFCanonize/InvalidQuadError``
 
 ### RDF model
 

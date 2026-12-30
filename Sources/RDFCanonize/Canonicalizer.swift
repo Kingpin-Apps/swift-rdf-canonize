@@ -21,20 +21,43 @@ extension RDFCanonize {
 
         /// Per-blank-node info: every quad that mentions the blank node,
         /// plus the cached first-degree hash (filled in during step 2).
-        private var blankNodeInfo: [String: BlankNodeInfo] = [:]
+        private var blankNodeInfo: [ScalarString: BlankNodeInfo] = [:]
 
         /// The canonical issuer (prefix `c14n`). Mutated in steps 3 and 4.
         private var canonicalIssuer = IdentifierIssuer(prefix: "c14n")
 
-        /// Remaining N-Degree calls before we throw `.iterationLimitExceeded`.
-        /// Computed in `run()` from the number of non-unique blank nodes
-        /// raised to `workFactor`. Decremented at the head of every
-        /// `hashNDegreeQuads` invocation.
-        private var remainingDeepIterations: Int = .max
+        /// What n-degree hashing may still spend. Unlimited unless the
+        /// caller sets a finite `workFactor`.
+        private var deepIterations = Allowance.unlimited
         /// Permutations visited across all n-degree hashes. A node with
         /// many identical neighbours enumerates n! orderings without
         /// recursing, which the deep-iteration budget alone never sees.
-        private var remainingPermutations: Int = .max
+        private var permutationCount = Allowance.unlimited
+        /// Elements handled: quads read, labels carried and permutation
+        /// entries. The other two allowances grow with a power of the
+        /// input and ignore how long each step is; this one is absolute.
+        private var elements = Allowance.unlimited
+
+        /// Ceiling for `elements` under any finite `workFactor`. Keeps the
+        /// worst case to about a second in an optimized build.
+        static let maxElements = 5_000_000
+
+        private struct Allowance {
+            static let unlimited = Allowance(limit: .max)
+
+            let limit: Int
+            private var used = 0
+
+            init(limit: Int) { self.limit = limit }
+
+            mutating func spend(_ amount: Int = 1) throws {
+                if limit == .max { return }
+                guard amount <= limit - used else {
+                    throw CanonicalizeError.iterationLimitExceeded(limit: limit)
+                }
+                used += amount
+            }
+        }
 
         private struct BlankNodeInfo {
             var quads: [Quad] = []
@@ -47,13 +70,14 @@ extension RDFCanonize {
         /// the dataset.
         ///
         /// Throws `CanonicalizeError.iterationLimitExceeded` when the
-        /// N-Degree Hash recursion exceeds `nonUniqueCount ^ workFactor`.
+        /// N-Degree Hash recursion exceeds `nonUniqueCount ^ workFactor`,
+        /// or when a finite `workFactor` meets the fixed work ceiling.
         /// `Int.max` disables the bound (the default for trusted inputs).
         static func canonicalLabels(
             for quads: [Quad],
             hashAlgorithm: HashAlgorithm = .sha256,
             workFactor: Int = .max
-        ) throws -> [String: String] {
+        ) throws -> [ScalarString: String] {
             var c = Canonicalizer(
                 quads: quads,
                 hashAlgorithm: hashAlgorithm,
@@ -70,18 +94,16 @@ extension RDFCanonize {
             self.workFactor = workFactor
         }
 
-        private mutating func run() throws -> [String: String] {
+        private mutating func run() throws -> [ScalarString: String] {
             // Steps 1–2: build blank-node → quads map.
             for quad in quads {
-                addBlankInfo(quad: quad, component: quad.subject)
-                addBlankInfo(quad: quad, component: quad.object)
-                if let g = quad.graph { addBlankInfo(quad: quad, component: g) }
+                addBlankInfo(quad: quad)
             }
 
             if blankNodeInfo.isEmpty { return [:] }
 
             // Step 5: compute first-degree hashes and bucket by hash.
-            var hashToBN: [String: [String]] = [:]
+            var hashToBN: [String: [ScalarString]] = [:]
             for id in blankNodeInfo.keys {
                 let h = hashFirstDegreeQuads(id: id)
                 blankNodeInfo[id]!.firstDegreeHash = h
@@ -91,7 +113,7 @@ extension RDFCanonize {
             // Step 5.4: assign canonical labels for unique first-degree
             // hashes (sorted by hash); collect non-unique groups for the
             // n-degree pass.
-            var nonUnique: [[String]] = []
+            var nonUnique: [[ScalarString]] = []
             for hash in hashToBN.keys.sorted() {
                 var ids = hashToBN[hash]!
                 if ids.count > 1 {
@@ -108,14 +130,13 @@ extension RDFCanonize {
             // Otherwise: limit = nonUniqueCount ^ workFactor (matches
             // the JS reference, mapping low/medium/high complexity →
             // workFactor 0/2/3 in the W3C conformance runner).
-            if workFactor == .max {
-                remainingDeepIterations = .max
-                remainingPermutations = .max
-            } else {
+            if workFactor != .max {
                 let nonUniqueCount = nonUnique.reduce(0) { $0 + $1.count }
-                remainingDeepIterations = boundedPow(nonUniqueCount, workFactor)
-                let (scaled, overflow) = remainingDeepIterations.multipliedReportingOverflow(by: 1024)
-                remainingPermutations = overflow ? .max : max(scaled, 1024)
+                let limit = boundedPow(nonUniqueCount, workFactor)
+                let (scaled, overflow) = limit.multipliedReportingOverflow(by: 1024)
+                deepIterations = Allowance(limit: limit)
+                permutationCount = Allowance(limit: overflow ? .max : max(scaled, 1024))
+                elements = Allowance(limit: Self.maxElements)
             }
 
             // Step 6: resolve non-unique groups via n-degree hashing.
@@ -146,26 +167,30 @@ extension RDFCanonize {
 
         // MARK: Blank-node info
 
-        private mutating func addBlankInfo(quad: Quad, component: Term) {
-            guard case .blankNode(let id) = component else { return }
-            blankNodeInfo[id, default: BlankNodeInfo()].quads.append(quad)
+        /// Record `quad` once for each distinct blank node it mentions,
+        /// however many positions that node fills.
+        private mutating func addBlankInfo(quad: Quad) {
+            var ids: Set<ScalarString> = []
+            for case .blankNode(let id)? in [quad.subject, quad.object, quad.graph] {
+                ids.insert(ScalarString(id))
+            }
+            for id in ids { blankNodeInfo[id, default: BlankNodeInfo()].quads.append(quad) }
         }
 
         // MARK: Hash First Degree Quads — §4.7
 
-        private func hashFirstDegreeQuads(id: String) -> String {
+        private func hashFirstDegreeQuads(id: ScalarString) -> String {
             guard let info = blankNodeInfo[id] else { return hashHex("") }
-            var nquads: [String] = []
+            var nquads: [ScalarString] = []
             for quad in info.quads {
                 let masked = mask(quad, target: id)
-                nquads.append(NQuadsWriter.serialize(quad: masked))
+                nquads.append(ScalarString(NQuadsWriter.serialize(quad: masked)))
             }
             nquads.sort()
-            let joined = nquads.joined(separator: "\n") + (nquads.isEmpty ? "" : "\n")
-            return hashHex(joined)
+            return hashHex(NQuadsWriter.serialize(lines: nquads.map(\.value)))
         }
 
-        private func mask(_ quad: Quad, target: String) -> Quad {
+        private func mask(_ quad: Quad, target: ScalarString) -> Quad {
             Quad(
                 subject: mask(quad.subject, target: target),
                 predicate: quad.predicate,
@@ -174,9 +199,9 @@ extension RDFCanonize {
             )
         }
 
-        private func mask(_ term: Term, target: String) -> Term {
+        private func mask(_ term: Term, target: ScalarString) -> Term {
             guard case .blankNode(let id) = term else { return term }
-            return .blankNode(id == target ? "_:a" : "_:z")
+            return .blankNode(ScalarString(id) == target ? "_:a" : "_:z")
         }
 
         // MARK: Hash Related Blank Node — §4.7
@@ -184,7 +209,7 @@ extension RDFCanonize {
         /// §4.7 Hash Related Blank Node. The "input" string is
         /// `position` + (optional) `<predicate>` + identifier-for-related.
         private func hashRelatedBlankNode(
-            related: String,
+            related: ScalarString,
             quad: Quad,
             issuer: IdentifierIssuer,
             position: Character
@@ -209,110 +234,156 @@ extension RDFCanonize {
 
         // MARK: Hash N-Degree Quads — §4.8
 
+        /// One suspended call of the algorithm. Calls nest once per blank
+        /// node on a symmetric path, so they are kept on an explicit stack:
+        /// a long path would overflow the thread's own.
+        private struct NDegreeCall {
+            /// Related-hash groups in sorted order, and the current one.
+            let groups: [(hash: String, related: [ScalarString])]
+            var groupIndex = 0
+            var permutations: LazyPermutations<ScalarString>
+
+            var dataToHash = ""
+            /// Labels issued by the groups completed so far.
+            var issuer: IdentifierIssuer
+
+            /// Best ordering of the current group so far.
+            var chosen: (path: String, issuer: IdentifierIssuer)?
+            /// The ordering being tried.
+            var attempt: Attempt?
+        }
+
+        private struct Attempt {
+            var path = ""
+            var issuer: IdentifierIssuer
+            /// Related nodes that need a nested call, and the current one.
+            var recursionList: [ScalarString] = []
+            var recursionIndex = 0
+        }
+
         private mutating func hashNDegreeQuads(
-            id: String,
+            id: ScalarString,
             issuer: IdentifierIssuer
         ) throws -> (hash: String, issuer: IdentifierIssuer) {
+            var stack = [try beginNDegreeCall(id: id, issuer: issuer)]
+            while true {
+                let top = stack.count - 1
+
+                // 5.4.5: recurse into related blank nodes that need
+                // further disambiguation.
+                if let attempt = stack[top].attempt {
+                    if attempt.recursionIndex < attempt.recursionList.count {
+                        let related = attempt.recursionList[attempt.recursionIndex]
+                        stack.append(try beginNDegreeCall(id: related, issuer: attempt.issuer))
+                        continue
+                    }
+                    // 5.4.6: keep the lexicographically-smallest path.
+                    if stack[top].chosen.map({ attempt.path < $0.path }) ?? true {
+                        stack[top].chosen = (attempt.path, attempt.issuer)
+                    }
+                    stack[top].attempt = nil
+                }
+
+                if stack[top].groupIndex < stack[top].groups.count {
+                    if let permutation = stack[top].permutations.next() {
+                        stack[top].attempt = try beginAttempt(permutation, in: stack[top])
+                    } else {
+                        finishGroup(of: &stack[top])
+                    }
+                    continue
+                }
+
+                let finished = stack.removeLast()
+                let hash = hashHex(finished.dataToHash)
+                if stack.isEmpty { return (hash, finished.issuer) }
+                resume(&stack[top - 1], hash: hash, issuer: finished.issuer)
+            }
+        }
+
+        /// Steps 1–3: build the hash-to-related-blank-nodes map.
+        private mutating func beginNDegreeCall(
+            id: ScalarString,
+            issuer: IdentifierIssuer
+        ) throws -> NDegreeCall {
             // Bounded-iteration safeguard. Without this, poison graphs
             // (e.g. the 10-node clique in W3C test #074) would explore
             // n! permutations recursively and never return.
-            if remainingDeepIterations == 0 {
-                throw CanonicalizeError.iterationLimitExceeded(
-                    limit: boundedPow(blankNodeInfo.count, workFactor)
-                )
-            }
-            remainingDeepIterations -= 1
+            try deepIterations.spend()
+            try elements.spend((blankNodeInfo[id]?.quads.count ?? 0) + issuer.issuedOrder.count)
 
-            // Step 1–3: build the hash-to-related-blank-nodes map.
-            let hashToRelated = createHashToRelated(id: id, issuer: issuer)
+            let groups = createHashToRelated(id: id, issuer: issuer)
+                .sorted { $0.key < $1.key }
+                .map { (hash: $0.key, related: $0.value) }
+            return NDegreeCall(
+                groups: groups,
+                permutations: Self.permutations(of: groups.first?.related ?? []),
+                issuer: issuer
+            )
+        }
 
-            // Step 4–5: walk related-hash groups in sorted order,
-            // accumulating chosen-path strings.
-            var dataToHash = ""
-            var workingIssuer = issuer
+        /// 5.4.4: build the first part of the path from the permutation
+        /// directly. Nil when it is already worse than the chosen path.
+        private mutating func beginAttempt(
+            _ permutation: [ScalarString],
+            in call: NDegreeCall
+        ) throws -> Attempt? {
+            try permutationCount.spend()
+            try elements.spend(permutation.count)
 
-            for relatedHash in hashToRelated.keys.sorted() {
-                dataToHash += relatedHash
-                let relatedList = hashToRelated[relatedHash]!
-
-                var chosenPath = ""
-                var chosenIssuer: IdentifierIssuer? = nil
-
-                for permutation in Self.permutations(of: relatedList) {
-                    // Each permutation is work too: a node with many
-                    // identical neighbours enumerates n! orderings
-                    // without recursing, so a finite budget must cover
-                    // them as well as the recursive calls, with a
-                    // separate, larger allowance than recursion.
-                    if remainingPermutations != .max {
-                        if remainingPermutations == 0 {
-                            throw CanonicalizeError.iterationLimitExceeded(
-                                limit: boundedPow(blankNodeInfo.count, workFactor)
-                            )
-                        }
-                        remainingPermutations -= 1
+            var attempt = Attempt(issuer: call.issuer)
+            for related in permutation {
+                if let canonical = canonicalIssuer.existing[related] {
+                    attempt.path += canonical
+                } else {
+                    if !attempt.issuer.hasId(related) {
+                        attempt.recursionList.append(related)
                     }
-                    var issuerCopy = workingIssuer
-                    var path = ""
-                    var recursionList: [String] = []
-                    var skipPermutation = false
-
-                    // 5.4.4: build the first part of the path from the
-                    // permutation directly.
-                    for related in permutation {
-                        if canonicalIssuer.hasId(related) {
-                            path += canonicalIssuer.existing[related]!
-                        } else {
-                            if !issuerCopy.hasId(related) {
-                                recursionList.append(related)
-                            }
-                            path += issuerCopy.getId(related)
-                        }
-                        if !chosenPath.isEmpty && path > chosenPath {
-                            skipPermutation = true
-                            break
-                        }
-                    }
-                    if skipPermutation { continue }
-
-                    // 5.4.5: recurse into related blank nodes that need
-                    // further disambiguation.
-                    for related in recursionList {
-                        let result = try hashNDegreeQuads(id: related, issuer: issuerCopy)
-                        path += issuerCopy.getId(related)
-                        path += "<\(result.hash)>"
-                        issuerCopy = result.issuer
-                        if !chosenPath.isEmpty && path > chosenPath {
-                            skipPermutation = true
-                            break
-                        }
-                    }
-                    if skipPermutation { continue }
-
-                    // 5.4.6: keep the lexicographically-smallest path.
-                    if chosenPath.isEmpty || path < chosenPath {
-                        chosenPath = path
-                        chosenIssuer = issuerCopy
-                    }
-                }
-
-                dataToHash += chosenPath
-                if let chosen = chosenIssuer {
-                    workingIssuer = chosen
+                    attempt.path += attempt.issuer.getId(related)
                 }
             }
+            return isWorse(attempt.path, than: call.chosen?.path) ? nil : attempt
+        }
 
-            return (hashHex(dataToHash), workingIssuer)
+        /// Continue the caller's ordering with the result of a nested
+        /// call, or drop the ordering once it is worse than the chosen one.
+        private func resume(_ call: inout NDegreeCall, hash: String, issuer: IdentifierIssuer) {
+            guard var attempt = call.attempt else { return }
+            call.attempt = nil
+            attempt.path += attempt.issuer.getId(attempt.recursionList[attempt.recursionIndex])
+            attempt.path += "<\(hash)>"
+            attempt.issuer = issuer
+            attempt.recursionIndex += 1
+            if !isWorse(attempt.path, than: call.chosen?.path) { call.attempt = attempt }
+        }
+
+        /// 5.5–5.6: append the group's result and move to the next group.
+        private func finishGroup(of call: inout NDegreeCall) {
+            call.dataToHash += call.groups[call.groupIndex].hash
+            if let chosen = call.chosen {
+                call.dataToHash += chosen.path
+                call.issuer = chosen.issuer
+            }
+            call.chosen = nil
+            call.groupIndex += 1
+            if call.groupIndex < call.groups.count {
+                call.permutations = Self.permutations(of: call.groups[call.groupIndex].related)
+            }
+        }
+
+        /// Paths hold only issued labels and hex digests, so they are ASCII
+        /// and `String` ordering is code point order.
+        private func isWorse(_ path: String, than chosen: String?) -> Bool {
+            chosen.map { path > $0 } ?? false
         }
 
         /// §4.8 step 3: for each quad mentioning `id`, hash every OTHER
         /// blank node component grouped by (position, predicate, target id).
         private func createHashToRelated(
-            id: String,
+            id: ScalarString,
             issuer: IdentifierIssuer
-        ) -> [String: [String]] {
+        ) -> [String: [ScalarString]] {
             guard let info = blankNodeInfo[id] else { return [:] }
-            var map: [String: [String]] = [:]
+            var map: [String: [ScalarString]] = [:]
             for quad in info.quads {
                 addRelatedHash(quad: quad, component: quad.subject, position: "s",
                                id: id, issuer: issuer, into: &map)
@@ -330,11 +401,13 @@ extension RDFCanonize {
             quad: Quad,
             component: Term,
             position: Character,
-            id: String,
+            id: ScalarString,
             issuer: IdentifierIssuer,
-            into map: inout [String: [String]]
+            into map: inout [String: [ScalarString]]
         ) {
-            guard case .blankNode(let related) = component, related != id else { return }
+            guard case .blankNode(let label) = component else { return }
+            let related = ScalarString(label)
+            guard related != id else { return }
             let h = hashRelatedBlankNode(related: related, quad: quad,
                                          issuer: issuer, position: position)
             map[h, default: []].append(related)

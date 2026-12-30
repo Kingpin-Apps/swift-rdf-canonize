@@ -50,19 +50,29 @@ struct NQuadsParserTests {
         #expect(lit.value == expected)
     }
 
-    @Test("Unknown short escape preserves the escaped character")
-    func unknownShortEscape_passesThroughChar() throws {
-        // `\x` isn't a recognized N-Quads escape — current parser
-        // returns the char after the backslash (line 149-150 in the
-        // parser). Pin that behavior so it's an intentional choice.
-        let line = #"<urn:s> <urn:p> "a\xb" ."#
-        let quads = try RDFCanonize.NQuadsParser.parse(line)
-        try #require(quads.count == 1)
-        guard case .literal(let lit) = quads[0].object else {
+    @Test("Malformed escapes in a literal throw", arguments: [
+        #"\q"#, #"\x"#, #"\u12"#, #"\u12G4"#, #"\U0001F60"#, #"\uD800"#, #"\uDC00"#, #"\U00110000"#, #"\u+123"#,
+    ])
+    func malformedEscape_inLiteral(_ escape: String) {
+        #expect(throws: RDFCanonize.NQuadsParser.ParseError.self) {
+            _ = try RDFCanonize.NQuadsParser.parse("<urn:s> <urn:p> \"a\(escape)z\" .")
+        }
+    }
+
+    @Test("Combining marks never merge with the syntax around them", arguments: [
+        ("\"\u{301}b\"", "\u{301}b"),
+        ("\"a\\n\u{301}b\"", "a\n\u{301}b"),
+        ("\"an\u{301}b\"", "an\u{301}b"),
+        ("\"a\\\\\u{301}\"", "a\\\u{301}"),
+        ("\"\\u0065\u{301}\"", "e\u{301}"),
+    ])
+    func combiningMarks_inLiteral(_ source: String, _ value: String) throws {
+        let quads = try RDFCanonize.NQuadsParser.parse("<urn:s> <urn:p> \(source) .")
+        guard case .literal(let lit) = try #require(quads.first).object else {
             Issue.record("object was not a literal")
             return
         }
-        #expect(lit.value == "axb")
+        #expect(Array(lit.value.unicodeScalars) == Array(value.unicodeScalars))
     }
 
     // MARK: - IRI escapes
@@ -79,19 +89,18 @@ struct NQuadsParserTests {
         #expect(s == "http://example.org/café")
     }
 
-    @Test("Irrelevant backslash inside an IRI is preserved")
-    func irrelevantBackslash_inIRI() throws {
-        // `\n` (not `\u…` / `\U…`) inside an IRI isn't an N-Quads
-        // escape; the parser preserves it verbatim (NQuadsParser.swift
-        // lines 175-177).
-        let line = #"<http://example.org/path\n> <urn:p> "v" ."#
-        let quads = try RDFCanonize.NQuadsParser.parse(line)
-        try #require(quads.count == 1)
-        guard case .iri(let s) = quads[0].subject else {
-            Issue.record("subject was not an IRI")
-            return
+    @Test("Malformed IRIs throw", arguments: [
+        #"<http://example.org/path\n>"#, #"<http://example.org/\u00ZZ>"#, #"<http://example.org/\uD800>"#,
+        "<http://example.org/a b>", "<http://example.org/<>", "<http://example.org/{a}>",
+        "<relative>", "<>", "<//host/path>", "<#fragment>", "<1a:b>",
+    ])
+    func malformed_IRI(_ iri: String) {
+        for line in ["\(iri) <urn:p> \"v\" .", "<urn:s> \(iri) \"v\" .", "<urn:s> <urn:p> \(iri) .",
+                     "<urn:s> <urn:p> \"v\"^^\(iri) .", "<urn:s> <urn:p> \"v\" \(iri) ."] {
+            #expect(throws: RDFCanonize.NQuadsParser.ParseError.self, "\(line)") {
+                _ = try RDFCanonize.NQuadsParser.parse(line)
+            }
         }
-        #expect(s == #"http://example.org/path\n"#)
     }
 
     // MARK: - Datatype + language tag
@@ -143,9 +152,6 @@ struct NQuadsParserTests {
     func crlfLineEndings() throws {
         let input = "<urn:s> <urn:p> \"v\" .\r\n<urn:s> <urn:p2> \"v2\" .\r\n"
         let quads = try RDFCanonize.NQuadsParser.parse(input)
-        // `split(separator: "\n")` leaves the trailing `\r`; the
-        // `trimmingCharacters(in: .whitespaces)` call at line 20 of
-        // NQuadsParser.swift removes it.
         #expect(quads.count == 2)
     }
 
@@ -197,5 +203,50 @@ struct NQuadsParserTests {
         #expect(throws: RDFCanonize.NQuadsParser.ParseError.self) {
             _ = try RDFCanonize.NQuadsParser.parse(line)
         }
+    }
+
+    @Test("Statements outside the grammar throw", arguments: [
+        "<urn:s> <urn:p> <urn:o>",
+        "<urn:s> <urn:p> <urn:o> . .",
+        "<urn:s> <urn:p> <urn:o> . <urn:s> <urn:p> <urn:o> .",
+        "\"a\" <urn:p> <urn:o> .",
+        "<urn:s> _:p <urn:o> .",
+        "<urn:s> \"p\" <urn:o> .",
+        "<urn:s> <urn:p> <urn:o> \"g\" .",
+        "<urn:s> <urn:p> \"x\"@ .",
+        "<urn:s> <urn:p> \"x\"@en- .",
+        "<urn:s> <urn:p> \"x\"@1 .",
+        "<urn:s> <urn:p> \"x\"@en^^<urn:t> .",
+        "<urn:s> <urn:p> \"x\"^<urn:t> .",
+        "<urn:s> <urn:p> \"line\nbreak\" .",
+        "<urn:s> <urn:p> _: .",
+        "<urn:s> <urn:p> _:-a .",
+        "<urn:s> <urn:p> _:a! .",
+        "<urn:s>\u{A0}<urn:p> <urn:o> .",
+        "<urn:s> <urn:p> <urn:o> .\nnot a statement",
+    ])
+    func malformed_statement(_ input: String) {
+        #expect(throws: RDFCanonize.NQuadsParser.ParseError.self) {
+            _ = try RDFCanonize.NQuadsParser.parse(input)
+        }
+    }
+
+    @Test("Optional whitespace, tabs and trailing comments are accepted", arguments: [
+        "<urn:s><urn:p>_:b.",
+        "\t<urn:s>\t<urn:p>\t_:b\t.\t",
+        "<urn:s> <urn:p> _:b . # comment",
+        "<urn:s> <urn:p> _:b .# comment\r\r\n\n",
+    ])
+    func layoutVariants(_ input: String) throws {
+        #expect(try RDFCanonize.NQuadsParser.parse(input) == [
+            .init(subject: .iri("urn:s"), predicate: .iri("urn:p"), object: .blankNode("_:b")),
+        ])
+    }
+
+    @Test("Blank-node labels follow the grammar", arguments: ["_:a.b", "_:0", "_:a-b", "_:a\u{B7}", "_:\u{E9}", "_:e\u{301}"])
+    func blankNodeLabels(_ label: String) throws {
+        #expect(try RDFCanonize.NQuadsParser.parse("\(label) <urn:p> \(label)<urn:g>.") == [
+            .init(subject: .blankNode(label), predicate: .iri("urn:p"), object: .blankNode(label), graph: .iri("urn:g")),
+        ])
     }
 }

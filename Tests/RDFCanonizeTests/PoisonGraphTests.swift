@@ -68,7 +68,7 @@ struct PoisonGraphTests {
     /// leaf blank nodes. Each star node relates to many indistinguishable
     /// leaves, so n-degree hashing walks leaves! orderings per call
     /// without recursing deeper.
-    private static func stars(leaves k: Int) -> [RDFCanonize.Quad] {
+    static func stars(leaves k: Int) -> [RDFCanonize.Quad] {
         var out: [RDFCanonize.Quad] = []
         for s in 0..<2 {
             for l in 0..<k {
@@ -81,6 +81,38 @@ struct PoisonGraphTests {
         return out
     }
 
+    /// `nodes` blank nodes, each linked to one leaf in `graphs` named graphs.
+    private static func sharedLeaf(nodes: Int, graphs: Int) -> [RDFCanonize.Quad] {
+        (0..<nodes).flatMap { n in
+            (0..<graphs).map { g in
+                .init(subject: .blankNode("_:n\(n)"), predicate: .iri("urn:p"),
+                      object: .blankNode("_:leaf"), graph: .iri("urn:g\(g)"))
+            }
+        }
+    }
+
+    /// One directed ring of identical blank nodes.
+    private static func cycle(nodes: Int) -> [RDFCanonize.Quad] {
+        (0..<nodes).map { n in
+            .init(subject: .blankNode("_:r\(n)"), predicate: .iri("urn:p"),
+                  object: .blankNode("_:r\((n + 1) % nodes)"))
+        }
+    }
+
+    /// Two identical directed chains whose nodes differ along the chain,
+    /// so resolving the first pair walks a whole chain in nested calls.
+    private static func twinChains(nodes: Int) -> [RDFCanonize.Quad] {
+        (0..<2).flatMap { c in
+            (0..<nodes).flatMap { n -> [RDFCanonize.Quad] in
+                let node = RDFCanonize.Term.blankNode("_:c\(c)n\(n)")
+                return [
+                    .init(subject: node, predicate: .iri("urn:i"), object: .literal(.init(value: "\(n)"))),
+                    .init(subject: node, predicate: .iri("urn:p"), object: .blankNode("_:c\(c)n\(n + 1)")),
+                ]
+            }
+        }
+    }
+
     @Test("A finite workFactor bounds permutations of identical neighbours, not just recursion")
     func starBound() {
         let start = ContinuousClock.now
@@ -88,6 +120,37 @@ struct PoisonGraphTests {
             _ = try RDFCanonize.canonicalize(quads: Self.stars(leaves: 10), workFactor: 2)
         }
         #expect(ContinuousClock.now - start < .seconds(5))
+    }
+
+    @Test("A finite workFactor also stops large stars and long permutations early", arguments: [
+        PoisonGraphTests.stars(leaves: 160),
+        PoisonGraphTests.stars(leaves: 1000),
+        PoisonGraphTests.sharedLeaf(nodes: 8, graphs: 200),
+        PoisonGraphTests.cycle(nodes: 400),
+    ])
+    func largeInputsFailFast(_ quads: [RDFCanonize.Quad]) {
+        let start = ContinuousClock.now
+        #expect(throws: RDFCanonize.CanonicalizeError.self) {
+            _ = try RDFCanonize.canonicalize(quads: quads, workFactor: 3)
+        }
+        #expect(ContinuousClock.now - start < .seconds(20))
+    }
+
+    @Test("Symmetric graphs of realistic size stay within a finite workFactor")
+    func moderateSymmetryFits() throws {
+        for quads in [Self.cycle(nodes: 60), Self.twinChains(nodes: 500)] {
+            let bounded = try RDFCanonize.canonicalize(quads: quads, workFactor: 2)
+            #expect(try bounded == RDFCanonize.canonicalize(quads: quads))
+        }
+    }
+
+    @Test("Long symmetric chains do not exhaust the stack")
+    func deepChain() async throws {
+        // Runs on a cooperative-pool thread, whose stack is small.
+        let out = try await Task.detached {
+            try RDFCanonize.canonicalize(quads: Self.twinChains(nodes: 1500))
+        }.value
+        #expect(out.utf8.count { $0 == 0x0A } == 4 * 1500)
     }
 
     @Test("Lazy permutations enumerate every ordering exactly once")

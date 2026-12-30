@@ -4,9 +4,11 @@ extension RDFCanonize {
     /// Serializer for RDF terms and quads in N-Quads form.
     enum NQuadsWriter {
         static func serialize(quads: [Quad]) -> String {
-            var lines: [String] = []
-            for q in quads { lines.append(serialize(quad: q)) }
-            return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
+            serialize(lines: quads.map { serialize(quad: $0) })
+        }
+
+        static func serialize(lines: [String]) -> String {
+            lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
         }
 
         static func serialize(quad: Quad) -> String {
@@ -26,7 +28,7 @@ extension RDFCanonize {
                 var s = "\"\(escapeLiteral(lit.value))\""
                 if let lang = lit.language {
                     s += "@\(lang)"
-                } else if lit.datatype != Literal.xsdString {
+                } else if ScalarString(lit.datatype) != ScalarString(Literal.xsdString) {
                     s += "^^<\(escapeIRI(lit.datatype))>"
                 }
                 return s

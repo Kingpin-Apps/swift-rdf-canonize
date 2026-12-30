@@ -1,9 +1,9 @@
-import Foundation
-
 extension RDFCanonize {
-    /// Minimal N-Quads parser. Follows the [RDF 1.1 N-Quads grammar](https://www.w3.org/TR/n-quads/#sec-grammar)
-    /// closely enough for the W3C rdf-canon test suite. Permissive
-    /// rather than strict — invalid lines are skipped.
+    /// Strict parser for the [RDF 1.1 N-Quads grammar](https://www.w3.org/TR/n-quads/#sec-grammar).
+    ///
+    /// Works on Unicode scalars, because a combining mark or CRLF would
+    /// otherwise merge with the syntax character before it. Anything
+    /// outside the grammar throws `ParseError`; nothing is skipped.
     enum NQuadsParser {
         enum ParseError: Error, CustomStringConvertible {
             case malformedLine(String)
@@ -15,223 +15,230 @@ extension RDFCanonize {
         }
 
         static func parse(_ input: String) throws -> [Quad] {
+            var scanner = Scanner(input)
             var quads: [Quad] = []
-            // Split on LF, CR, and CRLF only. Splitting on the
-            // `Character("\n")` misses CRLF because Swift treats `\r\n`
-            // as a single extended grapheme cluster, and using
-            // `CharacterSet.newlines` would over-split on Unicode
-            // newline-class characters (e.g. U+0085 NEL) that can
-            // legitimately appear inside literal values (W3C `test060`).
-            for raw in splitLines(input) {
-                var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                // Strip trailing dot (and any whitespace before it).
-                if line.hasSuffix(".") {
-                    line = String(line.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                if line.isEmpty || line.hasPrefix("#") { continue }
-                let terms = try tokenize(line)
-                guard terms.count == 3 || terms.count == 4 else {
-                    throw ParseError.malformedLine(line)
-                }
-                quads.append(Quad(
-                    subject: terms[0],
-                    predicate: terms[1],
-                    object: terms[2],
-                    graph: terms.count == 4 ? terms[3] : nil
-                ))
-            }
+            while let quad = try scanner.nextStatement() { quads.append(quad) }
             return quads
         }
 
-        /// Split `input` into lines on LF, CR, or CRLF only. Walking
-        /// the Unicode scalar view keeps surrogate pairs intact and
-        /// avoids over-splitting on Unicode newline-class characters
-        /// that legitimately appear inside literals (e.g. U+0085 NEL).
-        private static func splitLines(_ input: String) -> [String] {
-            var out: [String] = []
-            var current = ""
-            let scalars = input.unicodeScalars
-            var i = scalars.startIndex
-            while i < scalars.endIndex {
-                let s = scalars[i]
-                if s.value == 0x0D {
-                    // CR — consume the optional LF that may follow.
-                    out.append(current)
-                    current = ""
-                    let next = scalars.index(after: i)
-                    if next < scalars.endIndex, scalars[next].value == 0x0A {
-                        i = scalars.index(after: next)
+        /// `LANGTAG` without the leading `@`: `[a-zA-Z]+ ('-' [a-zA-Z0-9]+)*`.
+        static func isLanguageTag(_ tag: String) -> Bool {
+            let subtags = tag.utf8.split(separator: UInt8(ascii: "-"), omittingEmptySubsequences: false)
+            return subtags.enumerated().allSatisfy { index, subtag in
+                !subtag.isEmpty && subtag.allSatisfy { byte in
+                    let scalar = Unicode.Scalar(byte)
+                    return isASCIILetter(scalar) || (index > 0 && isDigit(scalar))
+                }
+            }
+        }
+
+        // MARK: Character classes
+
+        private static func isASCIILetter(_ s: Unicode.Scalar) -> Bool {
+            ("a"..."z").contains(s) || ("A"..."Z").contains(s)
+        }
+
+        private static func isDigit(_ s: Unicode.Scalar) -> Bool { ("0"..."9").contains(s) }
+
+        private static func isEOL(_ s: Unicode.Scalar) -> Bool { s == "\n" || s == "\r" }
+
+        /// `PN_CHARS_U`, which in N-Quads includes `_` and `:`.
+        private static func isLabelStart(_ s: Unicode.Scalar) -> Bool {
+            if isASCIILetter(s) || s == "_" || s == ":" { return true }
+            switch s.value {
+            case 0xC0...0xD6, 0xD8...0xF6, 0xF8...0x2FF, 0x370...0x37D, 0x37F...0x1FFF,
+                 0x200C...0x200D, 0x2070...0x218F, 0x2C00...0x2FEF, 0x3001...0xD7FF,
+                 0xF900...0xFDCF, 0xFDF0...0xFFFD, 0x10000...0xEFFFF:
+                return true
+            default:
+                return false
+            }
+        }
+
+        /// `PN_CHARS`.
+        private static func isLabelPart(_ s: Unicode.Scalar) -> Bool {
+            if isLabelStart(s) || isDigit(s) || s == "-" { return true }
+            switch s.value {
+            case 0xB7, 0x300...0x36F, 0x203F...0x2040: return true
+            default: return false
+            }
+        }
+
+        // MARK: Scanner
+
+        private struct Scanner {
+            private let scalars: [Unicode.Scalar]
+            private var index = 0
+            /// Start of the current line, for error messages.
+            private var lineStart = 0
+
+            init(_ input: String) { scalars = Array(input.unicodeScalars) }
+
+            private var peek: Unicode.Scalar? { index < scalars.count ? scalars[index] : nil }
+
+            private var malformed: ParseError {
+                let end = scalars[lineStart...].firstIndex(where: isEOL) ?? scalars.count
+                return .malformedLine(text(lineStart..<end))
+            }
+
+            private func text(_ range: Range<Int>) -> String {
+                var out = String.UnicodeScalarView()
+                out.append(contentsOf: scalars[range])
+                return String(out)
+            }
+
+            /// Consume `expected` or throw.
+            private mutating func expect(_ expected: Unicode.Scalar) throws {
+                guard peek == expected else { throw malformed }
+                index += 1
+            }
+
+            private mutating func skip(while matches: (Unicode.Scalar) -> Bool) {
+                while let s = peek, matches(s) { index += 1 }
+            }
+
+            /// The next statement, or nil at the end of the document.
+            mutating func nextStatement() throws -> Quad? {
+                while true {
+                    skipSpace()
+                    guard let s = peek else { return nil }
+                    if isEOL(s) {
+                        index += 1
+                        lineStart = index
+                    } else if s == "#" {
+                        skip { !isEOL($0) }
                     } else {
-                        i = next
+                        return try statement()
                     }
-                    continue
-                }
-                if s.value == 0x0A {
-                    out.append(current)
-                    current = ""
-                    i = scalars.index(after: i)
-                    continue
-                }
-                current.unicodeScalars.append(s)
-                i = scalars.index(after: i)
-            }
-            out.append(current)
-            return out
-        }
-
-        /// Tokenize a single (already dot-trimmed) N-Quads line into
-        /// 3 or 4 RDF terms.
-        private static func tokenize(_ line: String) throws -> [Term] {
-            var out: [Term] = []
-            var idx = line.startIndex
-            let end = line.endIndex
-            while idx < end {
-                // Skip whitespace.
-                while idx < end, line[idx].isWhitespace { idx = line.index(after: idx) }
-                guard idx < end else { break }
-
-                let ch = line[idx]
-                if ch == "<" {
-                    // IRI: <...>
-                    guard let close = line.range(of: ">", range: idx..<end) else {
-                        throw ParseError.malformedLine(line)
-                    }
-                    let raw = String(line[line.index(after: idx)..<close.lowerBound])
-                    out.append(.iri(unescapeIRI(raw)))
-                    idx = close.upperBound
-                } else if ch == "_" {
-                    // Blank node: _:label
-                    var labelEnd = line.index(after: idx)
-                    if labelEnd < end, line[labelEnd] == ":" {
-                        labelEnd = line.index(after: labelEnd)
-                    }
-                    while labelEnd < end, !line[labelEnd].isWhitespace {
-                        labelEnd = line.index(after: labelEnd)
-                    }
-                    out.append(.blankNode(String(line[idx..<labelEnd])))
-                    idx = labelEnd
-                } else if ch == "\"" {
-                    // Literal: "lex"[^^<dt>|@lang][@dir? — 1.1 not parsed]
-                    let lexStart = line.index(after: idx)
-                    var i = lexStart
-                    var escaped = false
-                    while i < end {
-                        if escaped { escaped = false; i = line.index(after: i); continue }
-                        if line[i] == "\\" { escaped = true; i = line.index(after: i); continue }
-                        if line[i] == "\"" { break }
-                        i = line.index(after: i)
-                    }
-                    guard i < end else { throw ParseError.malformedLine(line) }
-                    let lex = unescape(String(line[lexStart..<i]))
-                    var datatype = Literal.xsdString
-                    var lang: String? = nil
-                    idx = line.index(after: i) // step past closing "
-                    if idx < end, line[idx] == "@" {
-                        idx = line.index(after: idx)
-                        var langEnd = idx
-                        while langEnd < end, !line[langEnd].isWhitespace { langEnd = line.index(after: langEnd) }
-                        lang = String(line[idx..<langEnd])
-                        datatype = Literal.rdfLangString
-                        idx = langEnd
-                    } else if idx < end, line[idx] == "^",
-                              line.index(after: idx) < end,
-                              line[line.index(after: idx)] == "^"
-                    {
-                        idx = line.index(idx, offsetBy: 2)
-                        guard idx < end, line[idx] == "<",
-                              let close = line.range(of: ">", range: idx..<end)
-                        else { throw ParseError.malformedLine(line) }
-                        datatype = unescapeIRI(String(line[line.index(after: idx)..<close.lowerBound]))
-                        idx = close.upperBound
-                    }
-                    out.append(.literal(Literal(value: lex, datatype: datatype, language: lang)))
-                } else {
-                    throw ParseError.malformedLine(line)
                 }
             }
-            return out
-        }
 
-        /// Decode N-Quads literal escapes per
-        /// [§3.1 STRING_LITERAL_QUOTE](https://www.w3.org/TR/n-quads/#sec-grammar):
-        /// `\b \t \n \f \r \" \' \\` plus `\uXXXX` and `\UXXXXXXXX`.
-        private static func unescape(_ s: String) -> String {
-            var out = ""
-            out.reserveCapacity(s.count)
-            let chars = Array(s)
-            var i = 0
-            while i < chars.count {
-                let ch = chars[i]
-                if ch != "\\" { out.append(ch); i += 1; continue }
-                guard i + 1 < chars.count else { out.append(ch); break }
-                let next = chars[i + 1]
-                switch next {
-                case "b": out.append("\u{0008}"); i += 2
-                case "t": out.append("\t");       i += 2
-                case "n": out.append("\n");       i += 2
-                case "f": out.append("\u{000C}"); i += 2
-                case "r": out.append("\r");       i += 2
-                case "\"": out.append("\"");      i += 2
-                case "'":  out.append("'");       i += 2
-                case "\\": out.append("\\");      i += 2
-                case "u":
-                    if let scalar = readHexScalar(chars, start: i + 2, length: 4) {
-                        out.append(Character(scalar))
-                        i += 6
-                    } else {
-                        out.append(next); i += 2
+            private mutating func skipSpace() { skip { $0 == " " || $0 == "\t" } }
+
+            private mutating func statement() throws -> Quad {
+                let subject = try resource()
+                skipSpace()
+                let predicate = Term.iri(try iri())
+                skipSpace()
+                let object = peek == "\"" ? Term.literal(try literal()) : try resource()
+                skipSpace()
+                let graph = peek == "." ? nil : try resource()
+                skipSpace()
+                try expect(".")
+                skipSpace()
+                if peek == "#" { skip { !isEOL($0) } }
+                if let s = peek, !isEOL(s) { throw malformed }
+                return Quad(subject: subject, predicate: predicate, object: object, graph: graph)
+            }
+
+            /// An IRI or a blank node.
+            private mutating func resource() throws -> Term {
+                peek == "<" ? .iri(try iri()) : .blankNode(try blankNodeLabel())
+            }
+
+            private mutating func blankNodeLabel() throws -> String {
+                let start = index
+                try expect("_")
+                try expect(":")
+                guard let first = peek, isLabelStart(first) || isDigit(first) else { throw malformed }
+                skip { isLabelPart($0) || $0 == "." }
+                // A label cannot end in a dot; that dot ends the statement.
+                while scalars[index - 1] == "." { index -= 1 }
+                return text(start..<index)
+            }
+
+            /// `IRIREF`, which must also be absolute.
+            private mutating func iri() throws -> String {
+                try expect("<")
+                var out = String.UnicodeScalarView()
+                while let s = peek, s != ">" {
+                    index += 1
+                    switch s {
+                    case "\\":
+                        out.append(try unicodeEscape())
+                    case "\u{0}"..."\u{20}", "<", "\"", "{", "}", "|", "^", "`":
+                        throw malformed
+                    default:
+                        out.append(s)
                     }
-                case "U":
-                    if let scalar = readHexScalar(chars, start: i + 2, length: 8) {
-                        out.append(Character(scalar))
-                        i += 10
-                    } else {
-                        out.append(next); i += 2
-                    }
-                default:
-                    out.append(next); i += 2
                 }
+                try expect(">")
+                guard hasScheme(out) else { throw malformed }
+                return String(out)
             }
-            return out
-        }
 
-        /// Decode IRI escapes per
-        /// [§3.1 IRIREF](https://www.w3.org/TR/n-quads/#sec-grammar):
-        /// only `\uXXXX` and `\UXXXXXXXX` are recognized inside `<…>`.
-        static func unescapeIRI(_ s: String) -> String {
-            if !s.contains("\\") { return s }
-            var out = ""
-            out.reserveCapacity(s.count)
-            let chars = Array(s)
-            var i = 0
-            while i < chars.count {
-                let ch = chars[i]
-                if ch != "\\" || i + 1 >= chars.count {
-                    out.append(ch); i += 1; continue
-                }
-                let next = chars[i + 1]
-                if next == "u", let scalar = readHexScalar(chars, start: i + 2, length: 4) {
-                    out.append(Character(scalar)); i += 6
-                } else if next == "U", let scalar = readHexScalar(chars, start: i + 2, length: 8) {
-                    out.append(Character(scalar)); i += 10
-                } else {
-                    out.append(ch); i += 1
+            private func hasScheme(_ iri: String.UnicodeScalarView) -> Bool {
+                guard let first = iri.first, isASCIILetter(first),
+                      let colon = iri.firstIndex(of: ":") else { return false }
+                return iri[..<colon].allSatisfy {
+                    isASCIILetter($0) || isDigit($0) || $0 == "+" || $0 == "-" || $0 == "."
                 }
             }
-            return out
-        }
 
-        private static func readHexScalar(_ chars: [Character], start: Int, length: Int) -> Unicode.Scalar? {
-            guard start + length <= chars.count else { return nil }
-            var hex = ""
-            hex.reserveCapacity(length)
-            for j in start..<(start + length) {
-                let c = chars[j]
-                guard c.isHexDigit else { return nil }
-                hex.append(c)
+            private mutating func literal() throws -> Literal {
+                try expect("\"")
+                var value = String.UnicodeScalarView()
+                while let s = peek, s != "\"" {
+                    if isEOL(s) { throw malformed }
+                    index += 1
+                    value.append(s == "\\" ? try literalEscape() : s)
+                }
+                try expect("\"")
+
+                if peek == "@" {
+                    index += 1
+                    let start = index
+                    skip { isASCIILetter($0) || isDigit($0) || $0 == "-" }
+                    let tag = text(start..<index)
+                    guard isLanguageTag(tag) else { throw malformed }
+                    return Literal(value: String(value), datatype: Literal.rdfLangString, language: tag)
+                }
+                if peek == "^" {
+                    index += 1
+                    try expect("^")
+                    return Literal(value: String(value), datatype: try iri())
+                }
+                return Literal(value: String(value))
             }
-            guard let value = UInt32(hex, radix: 16) else { return nil }
-            return Unicode.Scalar(value)
+
+            /// `ECHAR | UCHAR`, after the backslash.
+            private mutating func literalEscape() throws -> Unicode.Scalar {
+                let decoded: Unicode.Scalar
+                switch peek {
+                case "b": decoded = "\u{8}"
+                case "t": decoded = "\t"
+                case "n": decoded = "\n"
+                case "f": decoded = "\u{C}"
+                case "r": decoded = "\r"
+                case "\"": decoded = "\""
+                case "'": decoded = "'"
+                case "\\": decoded = "\\"
+                default: return try unicodeEscape()
+                }
+                index += 1
+                return decoded
+            }
+
+            /// `UCHAR` (`uXXXX` or `UXXXXXXXX`), after the backslash.
+            /// Surrogates and values above U+10FFFF throw.
+            private mutating func unicodeEscape() throws -> Unicode.Scalar {
+                let length: Int
+                switch peek {
+                case "u": length = 4
+                case "U": length = 8
+                default: throw malformed
+                }
+                index += 1
+                var value: UInt32 = 0
+                for _ in 0..<length {
+                    guard let s = peek, s.properties.isASCIIHexDigit,
+                          let digit = Character(s).hexDigitValue else { throw malformed }
+                    value = value << 4 | UInt32(digit)
+                    index += 1
+                }
+                guard let scalar = Unicode.Scalar(value) else { throw malformed }
+                return scalar
+            }
         }
     }
 }
