@@ -1,3 +1,9 @@
+## 0.3.0 (2026-12-30)
+
+### Fix
+
+- compare terms by code point and count repeated blank nodes once
+
 ## 0.2.3 (2026-11-08)
 
 ### Fix
